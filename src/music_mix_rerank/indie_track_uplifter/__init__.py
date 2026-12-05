@@ -4,6 +4,7 @@ from music_mix_rerank.indie_track_uplifter.contracts import (
     IndieQuotaPolicy,
     IndieTierBudget,
     QuotaConservationStatus,
+    QuotaOverdraftError,
     QuotaReservation,
 )
 from music_mix_rerank.indie_track_uplifter.service import IndieQuotaService
@@ -13,5 +14,6 @@ __all__ = [
     "IndieQuotaService",
     "IndieTierBudget",
     "QuotaConservationStatus",
+    "QuotaOverdraftError",
     "QuotaReservation",
 ]

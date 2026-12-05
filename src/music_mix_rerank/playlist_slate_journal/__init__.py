@@ -3,6 +3,8 @@
 from music_mix_rerank.playlist_slate_journal.contracts import (
     JournalCommitReceipt,
     JournalReconciliationReport,
+    JournalRepairAction,
+    JournalRepairReport,
     JournalReplayRecord,
 )
 from music_mix_rerank.playlist_slate_journal.service import PlaylistSlateJournalService
@@ -10,6 +12,8 @@ from music_mix_rerank.playlist_slate_journal.service import PlaylistSlateJournal
 __all__ = [
     "JournalCommitReceipt",
     "JournalReconciliationReport",
+    "JournalRepairAction",
+    "JournalRepairReport",
     "JournalReplayRecord",
     "PlaylistSlateJournalService",
 ]

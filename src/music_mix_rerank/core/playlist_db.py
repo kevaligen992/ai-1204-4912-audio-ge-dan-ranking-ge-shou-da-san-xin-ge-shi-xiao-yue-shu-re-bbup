@@ -99,6 +99,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         FOREIGN KEY (slate_id) REFERENCES slate_journal(slate_id) ON DELETE CASCADE
     )
     """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_slate_journal_request_id
+    ON slate_journal (request_id)
+    """,
 )
 
 
@@ -166,11 +170,29 @@ class PlaylistDatabase:
         return conn
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        """Open a transaction; ``immediate=True`` takes the write lock up front (BEGIN IMMEDIATE).
+
+        BEGIN IMMEDIATE serializes concurrent writers at transaction start so that
+        quota/version checks inside the transaction observe the latest committed
+        state, and the loser of a last-slot race fails cleanly instead of hitting
+        SQLITE_BUSY_SNAPSHOT mid-transaction.
+        """
         conn = self.connect()
         try:
-            with conn:
-                yield conn
+            if immediate:
+                conn.isolation_level = None
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                except BaseException:
+                    conn.rollback()
+                    raise
+                else:
+                    conn.commit()
+            else:
+                with conn:
+                    yield conn
         finally:
             conn.close()
 

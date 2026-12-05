@@ -25,7 +25,7 @@ from music_mix_rerank.core.playlist_db import (
     PlaylistDatabase,
     load_mix_policy,
 )
-from music_mix_rerank.indie_track_uplifter import IndieQuotaService
+from music_mix_rerank.indie_track_uplifter import IndieQuotaService, QuotaOverdraftError
 from music_mix_rerank.mood_diversity_solver import MoodDiversitySolverService
 from music_mix_rerank.playlist_slate_journal import PlaylistSlateJournalService
 from music_mix_rerank.release_recency_curve import (
@@ -117,6 +117,27 @@ def run_playlist_pipeline(
     blocked_artists = list(request_payload.get("blocked_artists", []))
     listener_profile = dict(request_payload.get("listener_acoustic_profile", {}))
     positive_labels = list(request_payload.get("positive_labels", []))
+
+    # Idempotent retry: a request that already landed returns its original playlist
+    # and receipt without re-solving, re-consuming quota, or re-recording exposures.
+    existing = journal_svc.replay_by_request_id(request_id)
+    if existing is not None:
+        receipt = journal_svc.receipt_for_request(request_id)
+        reconciliation = journal_svc.reconcile(schedule_id=schedule_id)
+        return {
+            "request_id": existing.request_id,
+            "listener_id": existing.listener_id,
+            "request_ts": existing.request_ts,
+            "idempotent_replay": True,
+            "replay_source": "slate_journal",
+            "affinity_summary": {"replayed_from_journal": True},
+            "recency_summary": {"replayed_from_journal": True},
+            "spacing_summary": {"replayed_from_journal": True},
+            "quota_reservation": {"replayed_from_journal": True},
+            "solved_slate": dict(existing.audit_payload),
+            "commit_receipt": receipt.to_dict() if receipt is not None else None,
+            "reconciliation": reconciliation.to_dict(),
+        }
 
     windows = [TrackReleaseWindow.from_dict(item, catalog_version=catalog_version) for item in tracks]
     recency_svc.sync_release_windows(windows, catalog_version=catalog_version)
@@ -358,6 +379,11 @@ def build_parser() -> argparse.ArgumentParser:
     journal_p = sub.add_parser("journal", help="Inspect journaled slates and run conservation reconciliation")
     journal_p.add_argument("--schedule", default="indie_q4_week49", help="Indie quota schedule ID")
     journal_p.add_argument("--slate-id", default=None, help="Optional specific slate ID to replay")
+    journal_p.add_argument(
+        "--repair",
+        action="store_true",
+        help="Adjudicate one-sided deduction/journal records (journal authoritative: complete or refund)",
+    )
     return parser
 
 
@@ -367,6 +393,21 @@ def main(argv: list[str] | None = None) -> int:
     policy = load_mix_policy(args.policy or DEFAULT_POLICY_PATH)
     data_dir = resolve_data_dir(args.data_dir)
 
+    try:
+        return _dispatch_command(args, parser, policy, data_dir)
+    except QuotaOverdraftError as exc:
+        # Losing order of a last-slot race: the whole commit was rolled back,
+        # budget/exposures/journal untouched.
+        print(json.dumps({"error": "quota_overdraft", **exc.to_dict()}, ensure_ascii=False, indent=2))
+        return 1
+
+
+def _dispatch_command(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    policy: Mapping[str, Any],
+    data_dir: Path,
+) -> int:
     if args.command == "demo":
         result = run_demo_scenario(db_path=args.db, data_dir=data_dir, policy_path=args.policy)
     elif args.command == "degraded":
@@ -416,10 +457,12 @@ def main(argv: list[str] | None = None) -> int:
         spacing_svc = ArtistSpacingService.from_policy_dict(db, policy)
         quota_svc = IndieQuotaService.from_policy_dict(db, policy)
         journal_svc = PlaylistSlateJournalService(db=db, spacing_service=spacing_svc, quota_service=quota_svc)
+        repair_report = journal_svc.repair_one_sided_records(args.schedule) if args.repair else None
         reconciliation = journal_svc.reconcile(args.schedule)
         replay = journal_svc.replay_slate(args.slate_id) if args.slate_id else None
         result = {
             "mode": "journal",
+            "repair": repair_report.to_dict() if repair_report else None,
             "reconciliation": reconciliation.to_dict(),
             "recent_slates": journal_svc.list_recent_slates(limit=10),
             "replay": replay.to_dict() if replay else None,

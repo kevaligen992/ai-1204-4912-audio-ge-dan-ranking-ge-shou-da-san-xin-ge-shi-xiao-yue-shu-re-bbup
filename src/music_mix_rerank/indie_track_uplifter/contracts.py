@@ -6,6 +6,34 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+class QuotaOverdraftError(ValueError):
+    """Raised when a slate commit would consume more indie quota than the persisted remaining budget.
+
+    Subclasses ValueError for backward compatibility; mapped to HTTP 409 at the API
+    boundary so the losing order of a last-slot race fails as a clean conflict with
+    budget, exposures, and journal left untouched.
+    """
+
+    def __init__(self, schedule_id: str, tier_id: str, requested: int, remaining: int) -> None:
+        self.schedule_id = schedule_id
+        self.tier_id = tier_id
+        self.requested = requested
+        self.remaining = remaining
+        super().__init__(
+            f"Indie quota overdraft for tier {tier_id} in schedule {schedule_id}: "
+            f"requested {requested} > remaining {remaining}"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "error": "quota_overdraft",
+            "schedule_id": self.schedule_id,
+            "tier_id": self.tier_id,
+            "requested": self.requested,
+            "remaining": self.remaining,
+        }
+
+
 @dataclass(frozen=True)
 class IndieQuotaPolicy:
     """Target ratios and bounds for guaranteed indie track slots per playlist."""

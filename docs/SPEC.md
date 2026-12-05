@@ -30,6 +30,11 @@
 2. **M4 听众曝光窗**：`artist_exposures` 表按 `(listener_id, slot_seq)` 记录历史播放；当 M7 提交一次歌单后，M4 的 `slot_seq` 递增，同一听众的下一次请求立即感知最新歌手冷却距离。
 3. **M6 配额版本与守恒**：`indie_quota_budgets` 与 `indie_quota_ledger` 维护 `initial_budget`、`consumed_budget`、`remaining_budget` 与单调递增的 `budget_version`；每次提交扣减后校验 `initial_budget == consumed_budget + remaining_budget` 且账本汇总一致。
 4. **M7 落单与回放**：`slate_journal` 与 `slate_items` 记录 `slate_id`、各上游版本号与排序明细，并可通过 `write_json_atomic` 导出无半写风险的 JSON 审计快照。
+5. **M7 落单可靠性保证**：
+   - **幂等**：`slate_journal.request_id` 上有唯一索引；同一 `request_id` 重试返回原歌单与原回执（`slate_id` 为请求内容的纯函数），配额与曝光不新增。
+   - **原子**：一次落单的配额扣减、曝光回写、台账插入合并进单个 `BEGIN IMMEDIATE` 事务；两单争同一档最后一个席位时写锁先行序列化，后到的单在事务内检出超卖并整单回滚（余额、曝光、台账均不变），API 侧返回 HTTP 409。
+   - **恢复**：生成中途中断后，已提交歌单经 `slate_items ORDER BY position` 保持原曲序；审计快照丢失时按台账记录惰性重建。
+   - **裁定**：扣额记录（`indie_quota_ledger`）与落单台账（`slate_journal`）只剩一侧时，以落单台账为准——台账在而扣额缺则按审计载荷补齐扣减，扣额在而台账缺则退回预算并删除孤儿台账行；无法补齐的单据列入 `unresolved`。
 
 ## 4. SQLite WAL 表结构
 
@@ -39,7 +44,7 @@
 - `artist_exposures(exposure_id PK, listener_id, artist_id, track_id, slot_seq, played_at, slate_id)`
 - `indie_quota_budgets(schedule_id, tier_id, weight, initial_budget, consumed_budget, remaining_budget, budget_version, updated_at)`
 - `indie_quota_ledger(ledger_id PK, schedule_id, slate_id, tier_id, allocated_slots, consumed_slots, budget_version, recorded_at)`
-- `slate_journal(slate_id PK, request_id, listener_id, request_ts, catalog_version, spacing_policy_version, budget_version, total_tracks, indie_tracks, reconciled, audit_payload, created_at)`
+- `slate_journal(slate_id PK, request_id, listener_id, request_ts, catalog_version, spacing_policy_version, budget_version, total_tracks, indie_tracks, reconciled, audit_payload, created_at)`，`request_id` 上有唯一索引 `idx_slate_journal_request_id`（幂等落单键）
 - `slate_items(slate_id, position, track_id, artist_id, genre, mood, is_indie, indie_tier, final_score, spacing_rule)`
 
 ## 5. CLI 与 HTTP API 契约
@@ -50,7 +55,7 @@
 - `degraded`：运行退化压测批次，输出全部极端输入与陷阱验证结论 JSON
 - `rerank`：针对指定听众、时间戳与歌单长度执行一次完整重排并落单
 - `quota`：测试指定总槽位的最大余额法分配并输出配额守恒报告
-- `journal`：列举近期落单记录、执行跨表对账并支持按 `--slate-id` 回放
+- `journal`：列举近期落单记录、执行跨表对账并支持按 `--slate-id` 回放；`--repair` 裁定单边记录（以落单台账为准，补齐或退回）
 
 ### HTTP API 路由（`python3 -m music_mix_rerank.api`，支持纯函数 `dispatch()`）
 
@@ -66,3 +71,6 @@
 | `GET` | `/api/v1/quota/status` | 查询 M6 独立新歌配额守恒状态 |
 | `POST` | `/api/v1/quota/allocate` | 调用 M6 最大余额法槽位分配 |
 | `GET` | `/api/v1/journal/reconcile` | 执行 M7 跨表对账与指定 `slate_id` 回放 |
+| `POST` | `/api/v1/journal/repair` | 裁定单边扣额/台账记录（台账为准，补齐或退回） |
+
+`POST /api/v1/rerank` 为幂等入口：同一 `request_id` 重试返回 `idempotent_replay: true` 与原歌单、原回执；配额超卖（最后一席竞争失败）返回 HTTP 409 与 `quota_overdraft` 错误体，整单不产生任何落库副作用。

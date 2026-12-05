@@ -25,7 +25,7 @@ from music_mix_rerank.core.playlist_db import (
     PlaylistDatabase,
     load_mix_policy,
 )
-from music_mix_rerank.indie_track_uplifter import IndieQuotaService
+from music_mix_rerank.indie_track_uplifter import IndieQuotaService, QuotaOverdraftError
 from music_mix_rerank.playlist_slate_journal import PlaylistSlateJournalService
 from music_mix_rerank.skip_rate_debiaser import SkipRateDebiasService
 
@@ -40,6 +40,7 @@ ROUTE_TABLE: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/quota/status", "summary": "Inspect M6 indie quota budgets and conservation"},
     {"method": "POST", "path": "/api/v1/quota/allocate", "summary": "Compute M6 Largest-Remainder slot allocation"},
     {"method": "GET", "path": "/api/v1/journal/reconcile", "summary": "Run M7 journal conservation audit and recent list"},
+    {"method": "POST", "path": "/api/v1/journal/repair", "summary": "Adjudicate one-sided deduction/journal records (complete or refund)"},
 )
 
 
@@ -183,7 +184,28 @@ def dispatch(
                 "replay": replay.to_dict() if replay else None,
             }
 
+        if verb == "POST" and route == "/api/v1/journal/repair":
+            db = PlaylistDatabase(active_db_path)
+            seeded = seed_workspace_state(db, policy, source_dir, overwrite_quota=False)
+            schedule_id = str(body.get("schedule_id", seeded["schedule_id"]))
+            spacing_svc = ArtistSpacingService.from_policy_dict(db, policy)
+            quota_svc = IndieQuotaService.from_policy_dict(db, policy)
+            journal_svc = PlaylistSlateJournalService(
+                db=db,
+                spacing_service=spacing_svc,
+                quota_service=quota_svc,
+            )
+            repair = journal_svc.repair_one_sided_records(schedule_id)
+            return HTTPStatus.OK, {
+                "repair": repair.to_dict(),
+                "reconciliation": journal_svc.reconcile(schedule_id).to_dict(),
+            }
+
         return HTTPStatus.NOT_FOUND, {"error": "route_not_found", "method": verb, "path": route}
+    except QuotaOverdraftError as exc:
+        # Losing order of a last-slot race fails as a clean conflict; its commit
+        # was fully rolled back (budget, exposures, and journal untouched).
+        return HTTPStatus.CONFLICT, exc.to_dict()
     except (ValueError, KeyError) as exc:
         return HTTPStatus.BAD_REQUEST, {"error": "invalid_request", "detail": str(exc)}
 

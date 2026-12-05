@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +22,13 @@ def derive_slate_id(
     listener_id: str,
     request_ts: str,
     track_ids: list[str],
-    existing_count: int = 0,
 ) -> str:
-    """Create a deterministic, collision-resistant slate identifier for audit replay."""
-    seed = f"{request_id}|{listener_id}|{request_ts}|{','.join(track_ids)}|{existing_count}"
+    """Create a deterministic slate identifier derived purely from the request and its track order.
+
+    The id is a pure function of the logical request so that retrying the same
+    request converges on the already-committed slate instead of minting a new one.
+    """
+    seed = f"{request_id}|{listener_id}|{request_ts}|{','.join(track_ids)}"
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
     return f"slate_{digest}"
 
@@ -41,8 +45,21 @@ def compute_consumed_by_tier(
     return consumed
 
 
+def compute_consumed_by_tier_from_payload(
+    audit_payload: dict[str, Any],
+    tracked_tiers: set[str],
+) -> dict[str, int]:
+    """Recompute per-tier consumption from a persisted audit payload (used by one-sided repair)."""
+    consumed: dict[str, int] = {tier: 0 for tier in sorted(tracked_tiers)}
+    for item in audit_payload.get("items", []):
+        tier = str(item.get("indie_tier", ""))
+        if item.get("is_indie") and item.get("quota_filled") and tier in tracked_tiers:
+            consumed[tier] += 1
+    return consumed
+
+
 def insert_slate_journal_rows(
-    db: PlaylistDatabase,
+    conn: sqlite3.Connection,
     slate_id: str,
     slate: SolvedPlaylistSlate,
     request_ts: str,
@@ -51,56 +68,123 @@ def insert_slate_journal_rows(
     budget_version: int,
     reconciled: bool,
 ) -> None:
-    """Write journal header and ordered slate_items into SQLite WAL inside one transaction."""
+    """Write journal header and ordered slate_items on the caller's open transaction."""
     created_at = utc_now_iso()
     indie_count = sum(1 for item in slate.items if item.is_indie)
     audit_json = json.dumps(slate.to_dict(), ensure_ascii=False, sort_keys=True)
 
-    with db.transaction() as conn:
+    conn.execute(
+        """
+        INSERT INTO slate_journal (
+            slate_id, request_id, listener_id, request_ts,
+            catalog_version, spacing_policy_version, budget_version,
+            total_tracks, indie_tracks, reconciled, audit_payload, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            slate_id,
+            slate.request_id,
+            slate.listener_id,
+            request_ts,
+            catalog_version,
+            spacing_policy_version,
+            budget_version,
+            len(slate.items),
+            indie_count,
+            1 if reconciled else 0,
+            audit_json,
+            created_at,
+        ),
+    )
+    for item in slate.items:
         conn.execute(
             """
-            INSERT INTO slate_journal (
-                slate_id, request_id, listener_id, request_ts,
-                catalog_version, spacing_policy_version, budget_version,
-                total_tracks, indie_tracks, reconciled, audit_payload, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO slate_items (
+                slate_id, position, track_id, artist_id, genre, mood,
+                is_indie, indie_tier, final_score, spacing_rule
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 slate_id,
-                slate.request_id,
-                slate.listener_id,
-                request_ts,
-                catalog_version,
-                spacing_policy_version,
-                budget_version,
-                len(slate.items),
-                indie_count,
-                1 if reconciled else 0,
-                audit_json,
-                created_at,
+                item.position,
+                item.track_id,
+                item.artist_id,
+                item.genre,
+                item.mood,
+                1 if item.is_indie else 0,
+                item.indie_tier,
+                item.final_score,
+                item.spacing_rule,
             ),
         )
-        for item in slate.items:
-            conn.execute(
-                """
-                INSERT INTO slate_items (
-                    slate_id, position, track_id, artist_id, genre, mood,
-                    is_indie, indie_tier, final_score, spacing_rule
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    slate_id,
-                    item.position,
-                    item.track_id,
-                    item.artist_id,
-                    item.genre,
-                    item.mood,
-                    1 if item.is_indie else 0,
-                    item.indie_tier,
-                    item.final_score,
-                    item.spacing_rule,
-                ),
-            )
+
+
+def fetch_journal_header_by_request_id(
+    conn: sqlite3.Connection,
+    request_id: str,
+) -> sqlite3.Row | None:
+    """Load the committed journal header for a logical request id, if any."""
+    return conn.execute(
+        """
+        SELECT slate_id, request_id, listener_id, request_ts,
+               catalog_version, spacing_policy_version, budget_version,
+               total_tracks, indie_tracks, reconciled
+        FROM slate_journal
+        WHERE request_id = ?
+        """,
+        (request_id,),
+    ).fetchone()
+
+
+def count_exposures_for_slate(conn: sqlite3.Connection, slate_id: str) -> int:
+    """Count committed artist exposure rows attributed to a slate."""
+    row = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM artist_exposures WHERE slate_id = ?",
+        (slate_id,),
+    ).fetchone()
+    return int(row["cnt"]) if row else 0
+
+
+def find_orphan_ledger_slates(
+    conn: sqlite3.Connection,
+    schedule_id: str,
+) -> list[str]:
+    """Ledger-recorded slates (deduction side) with no matching journal header (order side)."""
+    rows = conn.execute(
+        """
+        SELECT DISTINCT l.slate_id AS slate_id
+        FROM indie_quota_ledger l
+        LEFT JOIN slate_journal j ON j.slate_id = l.slate_id
+        WHERE l.schedule_id = ? AND j.slate_id IS NULL
+        ORDER BY l.slate_id ASC
+        """,
+        (schedule_id,),
+    ).fetchall()
+    return [str(row["slate_id"]) for row in rows]
+
+
+def find_unledgered_slates(conn: sqlite3.Connection) -> list[str]:
+    """Journaled slates (order side) with no quota ledger rows anywhere (deduction side missing)."""
+    rows = conn.execute(
+        """
+        SELECT j.slate_id AS slate_id
+        FROM slate_journal j
+        WHERE NOT EXISTS (
+            SELECT 1 FROM indie_quota_ledger l WHERE l.slate_id = j.slate_id
+        )
+        ORDER BY j.slate_id ASC
+        """
+    ).fetchall()
+    return [str(row["slate_id"]) for row in rows]
+
+
+def schedule_has_budgets(conn: sqlite3.Connection, schedule_id: str) -> bool:
+    """Return True when the schedule has at least one persisted budget tier."""
+    row = conn.execute(
+        "SELECT 1 FROM indie_quota_budgets WHERE schedule_id = ? LIMIT 1",
+        (schedule_id,),
+    ).fetchone()
+    return row is not None
 
 
 def persist_atomic_replay_snapshot(
@@ -188,6 +272,8 @@ def build_reconciliation_report(
         e_row = conn.execute(
             "SELECT COUNT(*) AS cnt FROM artist_exposures WHERE slate_id != ''"
         ).fetchone()
+        orphan_slates = find_orphan_ledger_slates(conn, schedule_id)
+        unledgered = find_unledgered_slates(conn) if schedule_has_budgets(conn, schedule_id) else []
     finally:
         conn.close()
 
@@ -210,6 +296,14 @@ def build_reconciliation_report(
             f"consumed={quota_status.total_consumed}, remaining={quota_status.total_remaining}, "
             f"ledger={quota_status.ledger_consumed_sum}"
         )
+    if orphan_slates:
+        discrepancies.append(
+            f"orphan quota ledger deductions without journal entry: {', '.join(orphan_slates)}"
+        )
+    if unledgered:
+        discrepancies.append(
+            f"journaled slates missing quota ledger deductions: {', '.join(unledgered)}"
+        )
 
     return JournalReconciliationReport(
         schedule_id=schedule_id,
@@ -224,4 +318,6 @@ def build_reconciliation_report(
         exposure_count_matches_journal=exposures_match,
         all_checks_passed=(len(discrepancies) == 0),
         discrepancies=tuple(discrepancies),
+        orphan_ledger_slates=tuple(orphan_slates),
+        unledgered_slates=tuple(unledgered),
     )

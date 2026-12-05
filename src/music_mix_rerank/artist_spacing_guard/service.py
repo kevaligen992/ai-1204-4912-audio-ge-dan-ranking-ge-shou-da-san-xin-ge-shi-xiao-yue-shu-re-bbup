@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Collection, Mapping, Sequence
 
 from music_mix_rerank.artist_spacing_guard.contracts import (
@@ -150,24 +151,41 @@ class ArtistSpacingService:
         slate_id: str,
         played_items: Sequence[tuple[str, str]],
         played_at: str,
+        conn: sqlite3.Connection | None = None,
     ) -> int:
-        """Append committed slate (artist_id, track_id) plays into SQLite WAL advancing slot_seq."""
+        """Append committed slate (artist_id, track_id) plays into SQLite WAL advancing slot_seq.
+
+        When ``conn`` is provided the inserts join the caller's transaction so M7
+        can commit quota decrement, exposures, and journal rows atomically.
+        """
         if not played_items:
             return 0
-        with self.db.transaction() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(MAX(slot_seq), 0) AS max_seq FROM artist_exposures WHERE listener_id = ?",
-                (listener_id,),
-            ).fetchone()
-            current_seq = int(row["max_seq"]) if row else 0
-            for artist_id, track_id in played_items:
-                current_seq += 1
-                conn.execute(
-                    """
-                    INSERT INTO artist_exposures (
-                        listener_id, artist_id, track_id, slot_seq, played_at, slate_id
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (listener_id, artist_id, track_id, current_seq, played_at, slate_id),
-                )
+        if conn is not None:
+            return self._append_exposures(conn, listener_id, slate_id, played_items, played_at)
+        with self.db.transaction() as own_conn:
+            return self._append_exposures(own_conn, listener_id, slate_id, played_items, played_at)
+
+    def _append_exposures(
+        self,
+        conn: sqlite3.Connection,
+        listener_id: str,
+        slate_id: str,
+        played_items: Sequence[tuple[str, str]],
+        played_at: str,
+    ) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(slot_seq), 0) AS max_seq FROM artist_exposures WHERE listener_id = ?",
+            (listener_id,),
+        ).fetchone()
+        current_seq = int(row["max_seq"]) if row else 0
+        for artist_id, track_id in played_items:
+            current_seq += 1
+            conn.execute(
+                """
+                INSERT INTO artist_exposures (
+                    listener_id, artist_id, track_id, slot_seq, played_at, slate_id
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (listener_id, artist_id, track_id, current_seq, played_at, slate_id),
+            )
         return len(played_items)

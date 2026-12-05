@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Mapping, Sequence
 
 from music_mix_rerank.core.playlist_db import PlaylistDatabase, utc_now_iso
@@ -9,6 +10,7 @@ from music_mix_rerank.indie_track_uplifter.contracts import (
     IndieQuotaPolicy,
     IndieTierBudget,
     QuotaConservationStatus,
+    QuotaOverdraftError,
     QuotaReservation,
 )
 from music_mix_rerank.indie_track_uplifter.quota_allocator import (
@@ -76,18 +78,25 @@ class IndieQuotaService:
         """Load current persisted tier budgets for a schedule."""
         conn = self.db.connect()
         try:
-            rows = conn.execute(
-                """
-                SELECT schedule_id, tier_id, weight, initial_budget,
-                       consumed_budget, remaining_budget, budget_version
-                FROM indie_quota_budgets
-                WHERE schedule_id = ?
-                ORDER BY tier_id ASC
-                """,
-                (schedule_id,),
-            ).fetchall()
+            return self._load_budgets_with_conn(conn, schedule_id)
         finally:
             conn.close()
+
+    def _load_budgets_with_conn(
+        self,
+        conn: sqlite3.Connection,
+        schedule_id: str,
+    ) -> list[IndieTierBudget]:
+        rows = conn.execute(
+            """
+            SELECT schedule_id, tier_id, weight, initial_budget,
+                   consumed_budget, remaining_budget, budget_version
+            FROM indie_quota_budgets
+            WHERE schedule_id = ?
+            ORDER BY tier_id ASC
+            """,
+            (schedule_id,),
+        ).fetchall()
         return [
             IndieTierBudget(
                 schedule_id=str(row["schedule_id"]),
@@ -145,63 +154,185 @@ class IndieQuotaService:
         slate_id: str,
         allocated_by_tier: Mapping[str, int],
         consumed_by_tier: Mapping[str, int],
+        conn: sqlite3.Connection | None = None,
     ) -> QuotaConservationStatus:
-        """Atomically decrement remaining indie quota in SQLite WAL and log ledger rows."""
-        now_iso = utc_now_iso()
-        with self.db.transaction() as conn:
-            tiers_seen = sorted(set(allocated_by_tier.keys()) | set(consumed_by_tier.keys()))
-            for tier_id in tiers_seen:
-                consumed = max(0, int(consumed_by_tier.get(tier_id, 0)))
-                allocated = max(0, int(allocated_by_tier.get(tier_id, 0)))
-                row = conn.execute(
-                    """
-                    SELECT initial_budget, consumed_budget, remaining_budget, budget_version
-                    FROM indie_quota_budgets
-                    WHERE schedule_id = ? AND tier_id = ?
-                    """,
-                    (schedule_id, tier_id),
-                ).fetchone()
-                if row is None:
-                    continue
-                remaining = int(row["remaining_budget"])
-                if consumed > remaining:
-                    raise ValueError(
-                        f"Indie quota overdraft for tier {tier_id}: requested {consumed} > remaining {remaining}"
-                    )
-                new_consumed = int(row["consumed_budget"]) + consumed
-                new_remaining = remaining - consumed
-                new_version = int(row["budget_version"]) + 1
-                conn.execute(
-                    """
-                    UPDATE indie_quota_budgets
-                    SET consumed_budget = ?, remaining_budget = ?, budget_version = ?, updated_at = ?
-                    WHERE schedule_id = ? AND tier_id = ?
-                    """,
-                    (new_consumed, new_remaining, new_version, now_iso, schedule_id, tier_id),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO indie_quota_ledger (
-                        schedule_id, slate_id, tier_id, allocated_slots,
-                        consumed_slots, budget_version, recorded_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (schedule_id, slate_id, tier_id, allocated, consumed, new_version, now_iso),
-                )
+        """Atomically decrement remaining indie quota in SQLite WAL and log ledger rows.
+
+        When ``conn`` is provided the writes join the caller's transaction (used by
+        M7 to make quota decrement + exposure append + journal insert atomic); the
+        conservation audit then runs on that same connection so it observes the
+        uncommitted writes. Raises QuotaOverdraftError when a tier's remaining
+        budget cannot cover the consumption, rolling back the whole commit.
+        """
+        if conn is not None:
+            self._apply_consumption(conn, schedule_id, slate_id, allocated_by_tier, consumed_by_tier)
+            return self._audit_conservation_with_conn(conn, schedule_id)
+        with self.db.transaction() as own_conn:
+            self._apply_consumption(own_conn, schedule_id, slate_id, allocated_by_tier, consumed_by_tier)
         return self.audit_conservation(schedule_id)
+
+    def _apply_consumption(
+        self,
+        conn: sqlite3.Connection,
+        schedule_id: str,
+        slate_id: str,
+        allocated_by_tier: Mapping[str, int],
+        consumed_by_tier: Mapping[str, int],
+    ) -> None:
+        """Write budget decrements and ledger rows on an open connection."""
+        now_iso = utc_now_iso()
+        tiers_seen = sorted(set(allocated_by_tier.keys()) | set(consumed_by_tier.keys()))
+        for tier_id in tiers_seen:
+            consumed = max(0, int(consumed_by_tier.get(tier_id, 0)))
+            allocated = max(0, int(allocated_by_tier.get(tier_id, 0)))
+            row = conn.execute(
+                """
+                SELECT initial_budget, consumed_budget, remaining_budget, budget_version
+                FROM indie_quota_budgets
+                WHERE schedule_id = ? AND tier_id = ?
+                """,
+                (schedule_id, tier_id),
+            ).fetchone()
+            if row is None:
+                continue
+            remaining = int(row["remaining_budget"])
+            if consumed > remaining:
+                raise QuotaOverdraftError(
+                    schedule_id=schedule_id,
+                    tier_id=tier_id,
+                    requested=consumed,
+                    remaining=remaining,
+                )
+            new_consumed = int(row["consumed_budget"]) + consumed
+            new_remaining = remaining - consumed
+            new_version = int(row["budget_version"]) + 1
+            conn.execute(
+                """
+                UPDATE indie_quota_budgets
+                SET consumed_budget = ?, remaining_budget = ?, budget_version = ?, updated_at = ?
+                WHERE schedule_id = ? AND tier_id = ?
+                """,
+                (new_consumed, new_remaining, new_version, now_iso, schedule_id, tier_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO indie_quota_ledger (
+                    schedule_id, slate_id, tier_id, allocated_slots,
+                    consumed_slots, budget_version, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (schedule_id, slate_id, tier_id, allocated, consumed, new_version, now_iso),
+            )
+
+    def refund_slate_consumption(
+        self,
+        schedule_id: str,
+        slate_id: str,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, int]:
+        """Roll back ledger-recorded consumption for a slate that never landed in the journal.
+
+        Restores each tier's remaining/consumed budget from the ledger rows and
+        deletes those orphan rows, returning the refunded slots per tier. Used by
+        M7 one-sided repair when the slate journal (authoritative side) has no
+        record of the slate.
+        """
+        if conn is not None:
+            return self._apply_refund(conn, schedule_id, slate_id)
+        with self.db.transaction(immediate=True) as own_conn:
+            return self._apply_refund(own_conn, schedule_id, slate_id)
+
+    def _apply_refund(
+        self,
+        conn: sqlite3.Connection,
+        schedule_id: str,
+        slate_id: str,
+    ) -> dict[str, int]:
+        now_iso = utc_now_iso()
+        rows = conn.execute(
+            """
+            SELECT ledger_id, tier_id, consumed_slots
+            FROM indie_quota_ledger
+            WHERE schedule_id = ? AND slate_id = ?
+            ORDER BY ledger_id ASC
+            """,
+            (schedule_id, slate_id),
+        ).fetchall()
+        refunded: dict[str, int] = {}
+        for row in rows:
+            tier_id = str(row["tier_id"])
+            slots = int(row["consumed_slots"])
+            if slots <= 0:
+                continue
+            budget = conn.execute(
+                """
+                SELECT consumed_budget, remaining_budget, budget_version
+                FROM indie_quota_budgets
+                WHERE schedule_id = ? AND tier_id = ?
+                """,
+                (schedule_id, tier_id),
+            ).fetchone()
+            if budget is None:
+                raise ValueError(
+                    f"Cannot refund slate {slate_id}: budget row missing for tier {tier_id} "
+                    f"in schedule {schedule_id}"
+                )
+            if int(budget["consumed_budget"]) < slots:
+                raise ValueError(
+                    f"Cannot refund slate {slate_id}: tier {tier_id} consumed_budget "
+                    f"{int(budget['consumed_budget'])} < ledger slots {slots}"
+                )
+            conn.execute(
+                """
+                UPDATE indie_quota_budgets
+                SET consumed_budget = consumed_budget - ?,
+                    remaining_budget = remaining_budget + ?,
+                    budget_version = budget_version + 1,
+                    updated_at = ?
+                WHERE schedule_id = ? AND tier_id = ?
+                """,
+                (slots, slots, now_iso, schedule_id, tier_id),
+            )
+            refunded[tier_id] = refunded.get(tier_id, 0) + slots
+        conn.execute(
+            "DELETE FROM indie_quota_ledger WHERE schedule_id = ? AND slate_id = ?",
+            (schedule_id, slate_id),
+        )
+        return refunded
+
+    def audit_conservation_for_slate(self, slate_id: str) -> QuotaConservationStatus | None:
+        """Audit conservation for the schedule a committed slate consumed from (via ledger rows)."""
+        conn = self.db.connect()
+        try:
+            row = conn.execute(
+                "SELECT schedule_id FROM indie_quota_ledger WHERE slate_id = ? ORDER BY ledger_id ASC LIMIT 1",
+                (slate_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return self.audit_conservation(str(row["schedule_id"]))
 
     def audit_conservation(self, schedule_id: str) -> QuotaConservationStatus:
         """Verify exact conservation initial == consumed + remaining and ledger agreement."""
-        budgets = self.load_budgets(schedule_id)
         conn = self.db.connect()
         try:
-            ledger_row = conn.execute(
-                "SELECT COALESCE(SUM(consumed_slots), 0) AS ledger_sum FROM indie_quota_ledger WHERE schedule_id = ?",
-                (schedule_id,),
-            ).fetchone()
-            ledger_sum = int(ledger_row["ledger_sum"]) if ledger_row else 0
+            return self._audit_conservation_with_conn(conn, schedule_id)
         finally:
             conn.close()
+
+    def _audit_conservation_with_conn(
+        self,
+        conn: sqlite3.Connection,
+        schedule_id: str,
+    ) -> QuotaConservationStatus:
+        budgets = self._load_budgets_with_conn(conn, schedule_id)
+        ledger_row = conn.execute(
+            "SELECT COALESCE(SUM(consumed_slots), 0) AS ledger_sum FROM indie_quota_ledger WHERE schedule_id = ?",
+            (schedule_id,),
+        ).fetchone()
+        ledger_sum = int(ledger_row["ledger_sum"]) if ledger_row else 0
 
         total_initial = sum(b.initial_budget for b in budgets)
         total_consumed = sum(b.consumed_budget for b in budgets)
